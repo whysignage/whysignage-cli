@@ -1,0 +1,73 @@
+# WhySignage CLI (`whysignage-cli`)
+
+Lightweight, single-binary (`CGO_ENABLED=0`), AI-agent-friendly CLI for **WhySignage Core (`v2.54.0+`)**.
+
+Built for autonomous AI agents, CI/CD pipelines, and Zero-Trust operators who need structured machine-readable JSON output, safe dry-run preflight checks, mandatory audit intent tracking, and deterministic exit codes without pulling heavy runtimes.
+
+## Global Flags (Supported on Every Command)
+
+- `--json` — Outputs **100% valid structured JSON** on `stdout`. All human/diagnostic logs go strictly to `stderr`.
+- `--dry-run` — Validates permissions, blast-radius tags, `device_capabilities`, and strict JSON schemas on Core without mutating state or creating drafts.
+- `--intent "<reason>"` — Mandatory human-readable business motivation (≥ 10 characters) stored in the immutable audit trail for every mutation.
+- `--server <url>` (or `WHYSIGNAGE_URL`) — WhySignage Core base URL (default: `http://127.0.0.1:8080`).
+- `--token <token>` (or `WHYSIGNAGE_AGENT_TOKEN`) — OAuth 2.1 short-lived access token (`wsao_...`) or scoped agent token.
+- `--signing-secret <secret>` (or `WHYSIGNAGE_AGENT_SIGNING_SECRET`) — Optional HMAC-SHA256 signing key (`X-Agent-Signature`, `X-Agent-Timestamp`, `X-Agent-Nonce`).
+- `--admin-token <jwt>` (or `WHYSIGNAGE_ADMIN_TOKEN`) — Workspace admin JWT (used exclusively for human-privileged emergency commands like `agents revoke-and-rollback`).
+
+## Deterministic Exit Codes
+
+| Exit Code | Meaning |
+| :---: | :--- |
+| `0` | Success (read completed, `--dry-run` valid, or auto-committed mutation succeeded) |
+| `1` | Transport, network, or unexpected server error |
+| `2` | Validation error, `--intent` < 10 chars, anti-injection rejection, or `device_capabilities` mismatch (`400` / `422`) |
+| `3` | Permission denied, blast-radius violation, hard-coded denylist, frozen, or quarantined agent (`401` / `403` / `423` / `429` / `402`) |
+| `4` | Draft created and awaiting Human-in-the-Loop (HITL) approval (`202 Accepted`) |
+
+## Commands
+
+```bash
+# Read-only discovery
+whysignage-cli devices list --json
+whysignage-cli devices capabilities <device-id> --json
+whysignage-cli devices schedule <device-id> --json
+whysignage-cli plugins catalog --json
+whysignage-cli playlists list --json
+whysignage-cli drafts get <draft-id> --json
+whysignage-cli analytics pop-summary --json
+
+# Declarative Draft-Only mutations (with --dry-run and --intent)
+whysignage-cli slides create --json --dry-run \
+  --intent "Create weekend promo card for checkout screens" \
+  --title "Weekend Promo" \
+  --headline "20% Off Coffee" \
+  --tags "promo-cassa"
+
+whysignage-cli plugins assign --json \
+  --intent "Assign weather ticker to checkout zone" \
+  --plugin "weather" --template "tpl-main" --zone "zone-footer" \
+  --tags "promo-cassa" --config '{"city":"Milan"}'
+
+whysignage-cli playlists update --json \
+  --intent "Rotate morning promo playlist items" \
+  --playlist "pl-1" --tags "promo-cassa" \
+  --items '[{"asset_id":"asset-1","duration_ms":10000}]'
+
+# OAuth 2.1 PKCE token exchange & rotation
+whysignage-cli oauth exchange --json --code "<code>" --client-id "<id>" --redirect-uri "<uri>" --code-verifier "<verifier>"
+whysignage-cli oauth refresh --json --refresh-token "<refresh-token>"
+
+# Human admin 1-click PQC kill-switch (requires --admin-token)
+whysignage-cli agents revoke-and-rollback --json --admin-token "$WHYSIGNAGE_ADMIN_TOKEN" --agent-id "<agent-id>"
+```
+
+## Build & Test
+
+```bash
+go test -race -count=1 -v ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/whysignage-cli ./cmd/whysignage-cli
+```
+
+## Licensing
+
+Dual-licensed under **AGPLv3** ([`LICENSE`](./LICENSE)) and the **WhySignage Commercial License** ([`COMMERCIAL-LICENSE.md`](./COMMERCIAL-LICENSE.md)).
