@@ -15,18 +15,63 @@ import (
 	"github.com/whysignage/whysignage-cli/internal/client"
 )
 
-const Version = "2.54.0"
+const Version = "2.54.1"
 
 // Options holds global CLI flags supported across every subcommand.
 type Options struct {
-	JSONOutput    bool
-	DryRun        bool
-	Intent        string
-	ServerURL     string
-	AgentToken    string
-	SigningSecret string
-	AdminToken    string
+	JSONOutput        bool
+	DryRun            bool
+	AllowInsecureHTTP bool
+	Intent            string
+	ServerURL         string
+	AgentToken        string
+	SigningSecret     string
+	AdminToken        string
+	ArgvSecretPassed  bool
 }
+
+var knownGlobalBoolFlags = map[string]struct{}{
+	"json":                {},
+	"dry-run":             {},
+	"allow-insecure-http": {},
+}
+
+var knownGlobalValueFlags = map[string]struct{}{
+	"intent":              {},
+	"server":              {},
+	"token":               {},
+	"token-file":          {},
+	"signing-secret":      {},
+	"signing-secret-file": {},
+	"admin-token":         {},
+	"admin-token-file":    {},
+}
+
+var allowedSubcommandFlags = map[string]map[string]struct{}{
+	"devices list":               {"tag-expr": {}},
+	"devices capabilities":       {"id": {}},
+	"devices schedule":           {"id": {}},
+	"plugins catalog":            {},
+	"plugins assign":             {"plugin": {}, "template": {}, "zone": {}, "config": {}, "mode": {}, "tags": {}},
+	"playlists list":             {},
+	"playlists update":           {"playlist": {}, "items": {}, "name": {}, "tags": {}},
+	"slides create":              {"preset": {}, "title": {}, "headline": {}, "subheadline": {}, "body": {}, "price-badge": {}, "accent-color": {}, "qr-url": {}, "duration-ms": {}, "playlist": {}, "template": {}, "zone": {}, "tags": {}},
+	"drafts get":                 {"id": {}},
+	"analytics pop-summary":      {},
+	"oauth exchange":             {"code": {}, "client-id": {}, "client-secret": {}, "redirect-uri": {}, "code-verifier": {}, "resource": {}},
+	"oauth refresh":              {"refresh-token": {}, "client-id": {}, "client-secret": {}, "scope": {}, "resource": {}},
+	"agents revoke-and-rollback": {"agent-id": {}},
+}
+
+var knownSubcommandValueFlags = func() map[string]struct{} {
+	all := map[string]struct{}{}
+	for _, m := range allowedSubcommandFlags {
+		for k := range m {
+			all[k] = struct{}{}
+		}
+	}
+	return all
+}()
 
 // App encapsulates CLI execution for deterministic testing and zero-stdout-pollution JSON output.
 type App struct {
@@ -98,17 +143,68 @@ func (a *App) writeErr(opts Options, code int, errCode, msg string, details any)
 	return code
 }
 
-// parseArgs extracts global flags (--json, --dry-run, --intent, --server, --token, --signing-secret, --admin-token)
-// from anywhere in argv so agents can place flags before or after subcommands without error.
+func readSecretFile(path string) (string, error) {
+	raw, err := os.ReadFile(strings.TrimSpace(path))
+	if err != nil {
+		return "", err
+	}
+	val := strings.TrimSpace(string(raw))
+	if val == "" {
+		return "", fmt.Errorf("secret file %q is empty", path)
+	}
+	return val, nil
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func validateServerTransportSecurity(serverURL string, allowInsecureHTTP bool) (warnCleartext bool, err error) {
+	u, pErr := url.Parse(strings.TrimSpace(serverURL))
+	if pErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return false, fmt.Errorf("invalid --server URL %q (expected https://... or local http://127.0.0.1:...)", serverURL)
+	}
+	if u.Scheme == "http" && !isLoopbackHostname(u.Hostname()) {
+		if !allowInsecureHTTP {
+			return false, fmt.Errorf("refusing to transmit credentials over cleartext http:// to non-loopback host %q; use https:// or explicitly pass --allow-insecure-http", u.Host)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func unknownFlagError(flagToken string) error {
+	clean := strings.TrimLeft(flagToken, "-")
+	switch clean {
+	case "dryrun", "dry_run":
+		return fmt.Errorf("unknown flag %s (did you mean --dry-run?)", flagToken)
+	case "allowinsecurehttp":
+		return fmt.Errorf("unknown flag %s (did you mean --allow-insecure-http?)", flagToken)
+	default:
+		return fmt.Errorf("unknown flag %s", flagToken)
+	}
+}
+
+// parseArgs strictly extracts known global and subcommand flags from anywhere in argv,
+// rejecting any unknown flag (such as --dryrun) immediately instead of silently consuming arguments.
 func (a *App) parseArgs(argv []string) (Options, []string, map[string]string, error) {
 	opts := Options{
-		ServerURL:     a.getenv("WHYSIGNAGE_URL"),
-		AgentToken:    a.getenv("WHYSIGNAGE_AGENT_TOKEN"),
-		SigningSecret: a.getenv("WHYSIGNAGE_AGENT_SIGNING_SECRET"),
-		AdminToken:    a.getenv("WHYSIGNAGE_ADMIN_TOKEN"),
+		AllowInsecureHTTP: strings.EqualFold(strings.TrimSpace(a.getenv("WHYSIGNAGE_ALLOW_INSECURE_HTTP")), "true") || strings.TrimSpace(a.getenv("WHYSIGNAGE_ALLOW_INSECURE_HTTP")) == "1",
+		ServerURL:         a.getenv("WHYSIGNAGE_URL"),
+		AgentToken:        a.getenv("WHYSIGNAGE_AGENT_TOKEN"),
+		SigningSecret:     a.getenv("WHYSIGNAGE_AGENT_SIGNING_SECRET"),
+		AdminToken:        a.getenv("WHYSIGNAGE_ADMIN_TOKEN"),
 	}
 	if opts.ServerURL == "" {
 		opts.ServerURL = "http://127.0.0.1:8080"
+	}
+
+	// Pre-scan --json so even flag parse errors emit structured JSON on stdout when --json is present.
+	for _, arg := range argv {
+		if arg == "--json" || strings.EqualFold(arg, "--json=true") || arg == "--json=1" {
+			opts.JSONOutput = true
+		}
 	}
 
 	var positional []string
@@ -116,6 +212,13 @@ func (a *App) parseArgs(argv []string) (Options, []string, map[string]string, er
 
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
+		if arg == "-h" || arg == "--help" {
+			positional = append(positional, "help")
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
+			return opts, nil, nil, unknownFlagError(arg)
+		}
 		if !strings.HasPrefix(arg, "--") {
 			positional = append(positional, arg)
 			continue
@@ -129,22 +232,26 @@ func (a *App) parseArgs(argv []string) (Options, []string, map[string]string, er
 			hasEq = true
 		}
 
-		// Boolean global flags
-		switch name {
-		case "json":
+		if _, isBool := knownGlobalBoolFlags[name]; isBool {
+			bVal := true
 			if hasEq {
-				opts.JSONOutput = strings.EqualFold(val, "true") || val == "1"
-			} else {
-				opts.JSONOutput = true
+				bVal = strings.EqualFold(val, "true") || val == "1"
+			}
+			switch name {
+			case "json":
+				opts.JSONOutput = bVal
+			case "dry-run":
+				opts.DryRun = bVal
+			case "allow-insecure-http":
+				opts.AllowInsecureHTTP = bVal
 			}
 			continue
-		case "dry-run":
-			if hasEq {
-				opts.DryRun = strings.EqualFold(val, "true") || val == "1"
-			} else {
-				opts.DryRun = true
-			}
-			continue
+		}
+
+		_, isGlobalVal := knownGlobalValueFlags[name]
+		_, isSubVal := knownSubcommandValueFlags[name]
+		if !isGlobalVal && !isSubVal {
+			return opts, nil, nil, unknownFlagError("--" + name)
 		}
 
 		if !hasEq {
@@ -162,15 +269,49 @@ func (a *App) parseArgs(argv []string) (Options, []string, map[string]string, er
 			opts.ServerURL = val
 		case "token":
 			opts.AgentToken = val
+			opts.ArgvSecretPassed = true
+		case "token-file":
+			secret, err := readSecretFile(val)
+			if err != nil {
+				return opts, nil, nil, fmt.Errorf("failed reading --token-file: %w", err)
+			}
+			opts.AgentToken = secret
 		case "signing-secret":
 			opts.SigningSecret = val
+			opts.ArgvSecretPassed = true
+		case "signing-secret-file":
+			secret, err := readSecretFile(val)
+			if err != nil {
+				return opts, nil, nil, fmt.Errorf("failed reading --signing-secret-file: %w", err)
+			}
+			opts.SigningSecret = secret
 		case "admin-token":
 			opts.AdminToken = val
+			opts.ArgvSecretPassed = true
+		case "admin-token-file":
+			secret, err := readSecretFile(val)
+			if err != nil {
+				return opts, nil, nil, fmt.Errorf("failed reading --admin-token-file: %w", err)
+			}
+			opts.AdminToken = secret
 		default:
 			flags[name] = val
 		}
 	}
 	return opts, positional, flags, nil
+}
+
+func validateSubcommandFlags(cmdKey string, flags map[string]string) error {
+	allowed, ok := allowedSubcommandFlags[cmdKey]
+	if !ok {
+		return nil
+	}
+	for k := range flags {
+		if _, exists := allowed[k]; !exists {
+			return fmt.Errorf("unknown flag --%s for command %q", k, cmdKey)
+		}
+	}
+	return nil
 }
 
 func splitCSV(raw string) []string {
@@ -199,7 +340,11 @@ func decodeRawJSON(raw []byte) any {
 func (a *App) Run(ctx context.Context, argv []string) int {
 	opts, pos, flags, err := a.parseArgs(argv)
 	if err != nil {
-		return a.writeErr(opts, ExitValidationOrCapability, "flag_parse_error", err.Error(), nil)
+		errCode := "flag_parse_error"
+		if strings.Contains(err.Error(), "unknown flag") {
+			errCode = "unknown_flag"
+		}
+		return a.writeErr(opts, ExitValidationOrCapability, errCode, err.Error(), nil)
 	}
 	if len(pos) == 0 || pos[0] == "help" {
 		return a.writeResult(opts, ExitOK, map[string]any{
@@ -209,6 +354,9 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 				"--json (structured JSON stdout, diagnostics stderr)",
 				"--dry-run (validate permissions, device_capabilities & schema without mutating)",
 				"--intent <reason> (mandatory >=10 chars audit intent_reason on mutations)",
+				"--token-file <path> / WHYSIGNAGE_AGENT_TOKEN (preferred secure credential input)",
+				"--admin-token-file <path> / WHYSIGNAGE_ADMIN_TOKEN (preferred admin credential input)",
+				"--allow-insecure-http (explicit opt-in for cleartext http:// on non-loopback hosts)",
 			},
 			"exit_codes": map[string]int{
 				"ok":                         ExitOK,
@@ -241,16 +389,31 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 		})
 	}
 
-	cl := client.New(opts.ServerURL, opts.AgentToken, opts.SigningSecret, opts.AdminToken)
-	if a.HTTPClient != nil {
-		cl.HTTPClient = a.HTTPClient
-	}
-
-	// Route command
 	group := pos[0]
 	sub := ""
 	if len(pos) > 1 {
 		sub = pos[1]
+	}
+	cmdKey := strings.TrimSpace(group + " " + sub)
+	if err := validateSubcommandFlags(cmdKey, flags); err != nil {
+		return a.writeErr(opts, ExitValidationOrCapability, "unknown_flag", err.Error(), nil)
+	}
+
+	if opts.ArgvSecretPassed {
+		a.diag("warning: passing credentials via --token/--signing-secret/--admin-token exposes secrets in shell history and process listings; prefer WHYSIGNAGE_AGENT_TOKEN or --token-file")
+	}
+
+	warnHTTP, transErr := validateServerTransportSecurity(opts.ServerURL, opts.AllowInsecureHTTP)
+	if transErr != nil {
+		return a.writeErr(opts, ExitValidationOrCapability, "insecure_cleartext_transport", transErr.Error(), nil)
+	}
+	if warnHTTP {
+		a.diag("warning: sending credentials over cleartext http:// to non-loopback server %s (--allow-insecure-http enabled)", opts.ServerURL)
+	}
+
+	cl := client.New(opts.ServerURL, opts.AgentToken, opts.SigningSecret, opts.AdminToken)
+	if a.HTTPClient != nil {
+		cl.HTTPClient = a.HTTPClient
 	}
 
 	a.diag("whysignage-cli %s %s (dry_run=%v)", group, sub, opts.DryRun)
@@ -436,18 +599,38 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	case "oauth":
 		switch sub {
 		case "exchange":
-			return a.execHTTP(ctx, cl, opts, http.MethodPost, "/api/v1/oauth/token", map[string]any{
+			body := map[string]any{
 				"grant_type":    "authorization_code",
 				"code":          flags["code"],
 				"client_id":     flags["client-id"],
 				"redirect_uri":  flags["redirect-uri"],
 				"code_verifier": flags["code-verifier"],
-			}, false)
+			}
+			if cs := flags["client-secret"]; cs != "" {
+				body["client_secret"] = cs
+			}
+			if res := flags["resource"]; res != "" {
+				body["resource"] = res
+			}
+			return a.execHTTP(ctx, cl, opts, http.MethodPost, "/api/v1/oauth/token", body, false)
 		case "refresh":
-			return a.execHTTP(ctx, cl, opts, http.MethodPost, "/api/v1/oauth/token", map[string]any{
+			body := map[string]any{
 				"grant_type":    "refresh_token",
 				"refresh_token": flags["refresh-token"],
-			}, false)
+			}
+			if cid := flags["client-id"]; cid != "" {
+				body["client_id"] = cid
+			}
+			if cs := flags["client-secret"]; cs != "" {
+				body["client_secret"] = cs
+			}
+			if sc := flags["scope"]; sc != "" {
+				body["scope"] = sc
+			}
+			if res := flags["resource"]; res != "" {
+				body["resource"] = res
+			}
+			return a.execHTTP(ctx, cl, opts, http.MethodPost, "/api/v1/oauth/token", body, false)
 		default:
 			return a.writeErr(opts, ExitValidationOrCapability, "unknown_subcommand", "unknown oauth subcommand: "+sub, nil)
 		}

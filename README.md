@@ -9,10 +9,11 @@ Built for autonomous AI agents, CI/CD pipelines, and Zero-Trust operators who ne
 - `--json` — Outputs **100% valid structured JSON** on `stdout`. All human/diagnostic logs go strictly to `stderr`.
 - `--dry-run` — Validates permissions, blast-radius tags, `device_capabilities`, and strict JSON schemas on Core without mutating state or creating drafts.
 - `--intent "<reason>"` — Mandatory human-readable business motivation (≥ 10 characters) stored in the immutable audit trail for every mutation.
-- `--server <url>` (or `WHYSIGNAGE_URL`) — WhySignage Core base URL (default: `http://127.0.0.1:8080`).
-- `--token <token>` (or `WHYSIGNAGE_AGENT_TOKEN`) — OAuth 2.1 short-lived access token (`wsao_...`) or scoped agent token.
-- `--signing-secret <secret>` (or `WHYSIGNAGE_AGENT_SIGNING_SECRET`) — Optional HMAC-SHA256 signing key (`X-Agent-Signature`, `X-Agent-Timestamp`, `X-Agent-Nonce`).
-- `--admin-token <jwt>` (or `WHYSIGNAGE_ADMIN_TOKEN`) — Workspace admin JWT (used exclusively for human-privileged emergency commands like `agents revoke-and-rollback`).
+- `--server <url>` (or `WHYSIGNAGE_URL`) — WhySignage Core base URL (default: `http://127.0.0.1:8080`). Non-loopback servers **require `https://`** unless `--allow-insecure-http` is explicitly passed.
+- `--token-file <path>` (or `WHYSIGNAGE_AGENT_TOKEN`) — Preferred secure way to pass an OAuth 2.1 access token (`wsao_...`) without exposing it in shell history or `ps`. (`--token` is still accepted with a warning on `stderr`.)
+- `--signing-secret-file <path>` (or `WHYSIGNAGE_AGENT_SIGNING_SECRET`) — Preferred secure way to pass the optional HMAC-SHA256 signing key.
+- `--admin-token-file <path>` (or `WHYSIGNAGE_ADMIN_TOKEN`) — Preferred secure way to pass a Workspace Admin JWT for emergency commands like `agents revoke-and-rollback`.
+- `--allow-insecure-http` — Explicit opt-in to permit cleartext `http://` to a non-loopback host (emits a security warning on `stderr`).
 
 ## Deterministic Exit Codes
 
@@ -57,8 +58,9 @@ whysignage-cli playlists update --json \
 whysignage-cli oauth exchange --json --code "<code>" --client-id "<id>" --redirect-uri "<uri>" --code-verifier "<verifier>"
 whysignage-cli oauth refresh --json --refresh-token "<refresh-token>"
 
-# Human admin 1-click PQC kill-switch (requires --admin-token)
-whysignage-cli agents revoke-and-rollback --json --admin-token "$WHYSIGNAGE_ADMIN_TOKEN" --agent-id "<agent-id>"
+# Human admin 1-click PQC kill-switch (uses WHYSIGNAGE_ADMIN_TOKEN or --admin-token-file)
+export WHYSIGNAGE_URL="https://signage.example.com"
+whysignage-cli agents revoke-and-rollback --json --admin-token-file /run/secrets/admin_jwt --agent-id "<agent-id>"
 ```
 
 ## Build & Test

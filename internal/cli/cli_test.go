@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -344,5 +346,127 @@ func TestCLIOAuthRefreshAndKillSwitchAdminVsAgent(t *testing.T) {
 	})
 	if code != ExitOK || lastPath != "/api/v1/agents/agent-42/revoke-and-rollback" || lastAuth != "Bearer admin-jwt-ok" {
 		t.Fatalf("admin kill-switch failed: code=%d path=%s auth=%q", code, lastPath, lastAuth)
+	}
+}
+
+func TestCLIStrictFlagsRejectUnknownAndTypoDryRun(t *testing.T) {
+	called := false
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: func(string) string { return "" },
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				called = true
+				return jsonResponse(http.StatusOK, map[string]any{}), nil
+			}),
+		},
+	}
+
+	// Typo --dryrun must NOT consume --intent or execute a live mutation!
+	code := app.Run(context.Background(), []string{
+		"slides", "create",
+		"--json",
+		"--dryrun",
+		"--intent", "Valid intent reason for promo slide",
+		"--title", "Promo",
+		"--headline", "Offer",
+	})
+	if code != ExitValidationOrCapability {
+		t.Fatalf("expected exit %d for unknown flag --dryrun, got %d (stdout=%s stderr=%s)", ExitValidationOrCapability, code, stdout.String(), stderr.String())
+	}
+	if called {
+		t.Fatal("HTTP transport MUST NOT be called when an unknown flag is passed")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("stdout must be valid JSON on unknown_flag: %v (%q)", err, stdout.String())
+	}
+	if parsed["error"] != "unknown_flag" || !strings.Contains(parsed["msg"].(string), "--dry-run") {
+		t.Fatalf("unexpected error JSON for --dryrun: %#v", parsed)
+	}
+
+	// Valid flag for another subcommand must also be rejected on devices list
+	stdout.Reset()
+	code = app.Run(context.Background(), []string{
+		"--json", "devices", "list", "--headline", "wrong-cmd",
+	})
+	if code != ExitValidationOrCapability {
+		t.Fatalf("expected exit %d for wrong-subcommand flag, got %d", ExitValidationOrCapability, code)
+	}
+}
+
+func TestCLICleartextHTTPBlockedOnNonLoopbackAndSecretFiles(t *testing.T) {
+	called := false
+	var gotAuth string
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: func(string) string { return "" },
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				called = true
+				gotAuth = r.Header.Get("Authorization")
+				return jsonResponse(http.StatusOK, map[string]any{"devices": []any{}}), nil
+			}),
+		},
+	}
+
+	// 1. Cleartext http:// to non-loopback host MUST be blocked by default
+	code := app.Run(context.Background(), []string{
+		"--json",
+		"--server", "http://signage.remote.example",
+		"--token", "wsao_should_not_leak",
+		"devices", "list",
+	})
+	if code != ExitValidationOrCapability || called {
+		t.Fatalf("expected exit %d without network call for cleartext remote http, got code=%d called=%v", ExitValidationOrCapability, code, called)
+	}
+	if !strings.Contains(stdout.String(), "insecure_cleartext_transport") {
+		t.Fatalf("expected insecure_cleartext_transport error, got %s", stdout.String())
+	}
+
+	// 2. Explicit --allow-insecure-http permits remote http:// with warning on stderr
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{
+		"--json",
+		"--allow-insecure-http",
+		"--server", "http://signage.remote.example",
+		"--token", "wsao_explicit_optin",
+		"devices", "list",
+	})
+	if code != ExitOK || !called {
+		t.Fatalf("expected exit 0 with --allow-insecure-http, got %d (%s)", code, stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "cleartext http://") || !strings.Contains(stderr.String(), "shell history") {
+		t.Fatalf("expected cleartext & argv secret warnings on stderr, got %q", stderr.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("stdout must remain pure JSON despite stderr warnings: %v (%q)", err, stdout.String())
+	}
+
+	// 3. --token-file avoids argv warning cleanly
+	tokPath := filepath.Join(t.TempDir(), "agent.tok")
+	if err := os.WriteFile(tokPath, []byte("wsao_from_file_secure\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	gotAuth = ""
+	code = app.Run(context.Background(), []string{
+		"--json",
+		"--server", "https://signage.remote.example",
+		"--token-file", tokPath,
+		"devices", "list",
+	})
+	if code != ExitOK || gotAuth != "Bearer wsao_from_file_secure" {
+		t.Fatalf("expected --token-file auth success, got code=%d auth=%q", code, gotAuth)
+	}
+	if strings.Contains(stderr.String(), "shell history") {
+		t.Fatalf("did not expect argv secret warning when using --token-file, got %q", stderr.String())
 	}
 }
