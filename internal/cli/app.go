@@ -15,7 +15,7 @@ import (
 	"github.com/whysignage/whysignage-cli/internal/client"
 )
 
-const Version = "2.54.1"
+const Version = "2.54.2"
 
 // Options holds global CLI flags supported across every subcommand.
 type Options struct {
@@ -58,8 +58,8 @@ var allowedSubcommandFlags = map[string]map[string]struct{}{
 	"slides create":              {"preset": {}, "title": {}, "headline": {}, "subheadline": {}, "body": {}, "price-badge": {}, "accent-color": {}, "qr-url": {}, "duration-ms": {}, "playlist": {}, "template": {}, "zone": {}, "tags": {}},
 	"drafts get":                 {"id": {}},
 	"analytics pop-summary":      {},
-	"oauth exchange":             {"code": {}, "client-id": {}, "client-secret": {}, "redirect-uri": {}, "code-verifier": {}, "resource": {}},
-	"oauth refresh":              {"refresh-token": {}, "client-id": {}, "client-secret": {}, "scope": {}, "resource": {}},
+	"oauth exchange":             {"code": {}, "code-file": {}, "client-id": {}, "client-secret": {}, "client-secret-file": {}, "redirect-uri": {}, "code-verifier": {}, "code-verifier-file": {}, "resource": {}},
+	"oauth refresh":              {"refresh-token": {}, "refresh-token-file": {}, "client-id": {}, "client-secret": {}, "client-secret-file": {}, "scope": {}, "resource": {}},
 	"agents revoke-and-rollback": {"agent-id": {}},
 }
 
@@ -143,16 +143,60 @@ func (a *App) writeErr(opts Options, code int, errCode, msg string, details any)
 	return code
 }
 
+const maxSecretFileBytes = 64 << 10
+
+func privateSecretFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Mode().Perm()&0o077 == 0
+}
+
 func readSecretFile(path string) (string, error) {
-	raw, err := os.ReadFile(strings.TrimSpace(path))
+	path = strings.TrimSpace(path)
+	before, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
+	if !privateSecretFile(before) {
+		return "", fmt.Errorf("secret file must be a regular file readable only by its owner")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !privateSecretFile(info) || !os.SameFile(before, info) {
+		return "", fmt.Errorf("secret file changed or is not owner-only")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxSecretFileBytes {
+		return "", fmt.Errorf("secret file exceeds size limit")
+	}
 	val := strings.TrimSpace(string(raw))
 	if val == "" {
-		return "", fmt.Errorf("secret file %q is empty", path)
+		return "", fmt.Errorf("secret file is empty")
 	}
 	return val, nil
+}
+
+func (a *App) oauthSecret(flags map[string]string, name, env string) (string, error) {
+	raw, rawSet := flags[name]
+	file, fileSet := flags[name+"-file"]
+	switch {
+	case rawSet && fileSet:
+		return "", fmt.Errorf("provide only one credential input for OAuth %s", name)
+	case fileSet:
+		return readSecretFile(file)
+	case rawSet:
+		return raw, nil
+	default:
+		return strings.TrimSpace(a.getenv(env)), nil
+	}
 }
 
 func isLoopbackHostname(host string) bool {
@@ -162,8 +206,8 @@ func isLoopbackHostname(host string) bool {
 
 func validateServerTransportSecurity(serverURL string, allowInsecureHTTP bool) (warnCleartext bool, err error) {
 	u, pErr := url.Parse(strings.TrimSpace(serverURL))
-	if pErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-		return false, fmt.Errorf("invalid --server URL %q (expected https://... or local http://127.0.0.1:...)", serverURL)
+	if pErr != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false, fmt.Errorf("invalid --server URL (expected https://... or local http://127.0.0.1:..., without credentials, query or fragment)")
 	}
 	if u.Scheme == "http" && !isLoopbackHostname(u.Hostname()) {
 		if !allowInsecureHTTP {
@@ -295,6 +339,10 @@ func (a *App) parseArgs(argv []string) (Options, []string, map[string]string, er
 			}
 			opts.AdminToken = secret
 		default:
+			switch name {
+			case "refresh-token", "client-secret", "code", "code-verifier":
+				opts.ArgvSecretPassed = true
+			}
 			flags[name] = val
 		}
 	}
@@ -400,7 +448,7 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 	}
 
 	if opts.ArgvSecretPassed {
-		a.diag("warning: passing credentials via --token/--signing-secret/--admin-token exposes secrets in shell history and process listings; prefer WHYSIGNAGE_AGENT_TOKEN or --token-file")
+		a.diag("warning: passing credentials via a literal argument exposes secrets in shell history and process listings; pass the corresponding --*-file option or environment variable")
 	}
 
 	warnHTTP, transErr := validateServerTransportSecurity(opts.ServerURL, opts.AllowInsecureHTTP)
@@ -598,37 +646,30 @@ func (a *App) Run(ctx context.Context, argv []string) int {
 
 	case "oauth":
 		switch sub {
-		case "exchange":
-			body := map[string]any{
-				"grant_type":    "authorization_code",
-				"code":          flags["code"],
-				"client_id":     flags["client-id"],
-				"redirect_uri":  flags["redirect-uri"],
-				"code_verifier": flags["code-verifier"],
+		case "exchange", "refresh":
+			body := map[string]any{}
+			credentialInputs := map[string]string{"client-secret": "WHYSIGNAGE_OAUTH_CLIENT_SECRET"}
+			for _, name := range []string{"client-id", "scope", "resource", "redirect-uri"} {
+				if val := flags[name]; val != "" {
+					body[strings.ReplaceAll(name, "-", "_")] = val
+				}
 			}
-			if cs := flags["client-secret"]; cs != "" {
-				body["client_secret"] = cs
+			if sub == "exchange" {
+				body["grant_type"] = "authorization_code"
+				credentialInputs["code"] = "WHYSIGNAGE_OAUTH_CODE"
+				credentialInputs["code-verifier"] = "WHYSIGNAGE_OAUTH_CODE_VERIFIER"
+			} else {
+				body["grant_type"] = "refresh_token"
+				credentialInputs["refresh-token"] = "WHYSIGNAGE_OAUTH_REFRESH_TOKEN"
 			}
-			if res := flags["resource"]; res != "" {
-				body["resource"] = res
-			}
-			return a.execHTTP(ctx, cl, opts, http.MethodPost, "/api/v1/oauth/token", body, false)
-		case "refresh":
-			body := map[string]any{
-				"grant_type":    "refresh_token",
-				"refresh_token": flags["refresh-token"],
-			}
-			if cid := flags["client-id"]; cid != "" {
-				body["client_id"] = cid
-			}
-			if cs := flags["client-secret"]; cs != "" {
-				body["client_secret"] = cs
-			}
-			if sc := flags["scope"]; sc != "" {
-				body["scope"] = sc
-			}
-			if res := flags["resource"]; res != "" {
-				body["resource"] = res
+			for name, env := range credentialInputs {
+				credential, err := a.oauthSecret(flags, name, env)
+				if err != nil {
+					return a.writeErr(opts, ExitValidationOrCapability, "invalid_credential_input", err.Error(), nil)
+				}
+				if credential != "" {
+					body[strings.ReplaceAll(name, "-", "_")] = credential
+				}
 			}
 			return a.execHTTP(ctx, cl, opts, http.MethodPost, "/api/v1/oauth/token", body, false)
 		default:

@@ -42,10 +42,16 @@ func New(baseURL, agentToken, signingSecret, adminToken string) *Client {
 }
 
 func (c *Client) httpClient() *http.Client {
+	client := http.Client{Timeout: 30 * time.Second}
 	if c.HTTPClient != nil {
-		return c.HTTPClient
+		client = *c.HTTPClient
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	// Every API path is fixed. Never forward a bearer, signed request or OAuth
+	// grant body to a redirect target, even on the same host.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &client
 }
 
 func computeSignature(secret, method, reqPath, ts, nonce string, body []byte) string {

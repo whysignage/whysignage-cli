@@ -56,7 +56,7 @@ whysignage-cli playlists update --json \
 
 # OAuth 2.1 PKCE token exchange & rotation
 whysignage-cli oauth exchange --json --code "<code>" --client-id "<id>" --redirect-uri "<uri>" --code-verifier "<verifier>"
-whysignage-cli oauth refresh --json --refresh-token "<refresh-token>"
+whysignage-cli oauth refresh --json --refresh-token-file /run/secrets/whysignage_oauth_refresh_token
 
 # Human admin 1-click PQC kill-switch (uses WHYSIGNAGE_ADMIN_TOKEN or --admin-token-file)
 export WHYSIGNAGE_URL="https://signage.example.com"
@@ -73,3 +73,11 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/whysignage-cli ./cmd/wh
 ## Licensing
 
 Dual-licensed under **AGPLv3** ([`LICENSE`](./LICENSE)) and the **WhySignage Commercial License** ([`COMMERCIAL-LICENSE.md`](./COMMERCIAL-LICENSE.md)).
+
+OAuth grants and client credentials can be supplied without shell arguments:
+`--code-file`, `--code-verifier-file`, `--refresh-token-file` and
+`--client-secret-file`, or their `WHYSIGNAGE_OAUTH_CODE`,
+`WHYSIGNAGE_OAUTH_CODE_VERIFIER`, `WHYSIGNAGE_OAUTH_REFRESH_TOKEN` and
+`WHYSIGNAGE_OAUTH_CLIENT_SECRET` environment equivalents. Use owner-only regular
+files (typically mode 0600 or 0400). API redirects are not followed; configure
+`--server` with the final Core base URL.
