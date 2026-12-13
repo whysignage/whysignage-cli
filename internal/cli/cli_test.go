@@ -470,3 +470,32 @@ func TestCLICleartextHTTPBlockedOnNonLoopbackAndSecretFiles(t *testing.T) {
 		t.Fatalf("did not expect argv secret warning when using --token-file, got %q", stderr.String())
 	}
 }
+
+func TestOAuthRefreshUsesOwnerOnlyFile(t *testing.T) {
+	credentialPath := filepath.Join(t.TempDir(), "refresh-token")
+	if err := os.WriteFile(credentialPath, []byte("fixture-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	app := NewApp(&out, &diag)
+	app.Getenv = func(string) string { return "" }
+	app.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var grant struct {
+			GrantType string `json:"grant_type"`
+			Token     string `json:"refresh_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&grant); err != nil {
+			t.Fatal(err)
+		}
+		if grant.GrantType != "refresh_token" || grant.Token != "fixture-token" {
+			t.Fatal("expected grant configured from private credential file")
+		}
+		return jsonResponse(http.StatusOK, map[string]bool{"ok": true}), nil
+	})}
+	if code := app.Run(context.Background(), []string{"oauth", "refresh", "--json", "--refresh-token-file", credentialPath}); code != ExitOK {
+		t.Fatalf("unexpected exit code %d: %s", code, diag.String())
+	}
+	if strings.Contains(diag.String(), "fixture-token") || strings.Contains(out.String(), "fixture-token") {
+		t.Fatal("should not echo credential input")
+	}
+}

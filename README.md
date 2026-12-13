@@ -4,6 +4,15 @@ Lightweight, single-binary (`CGO_ENABLED=0`), AI-agent-friendly CLI for **WhySig
 
 Built for autonomous AI agents, CI/CD pipelines, and Zero-Trust operators who need structured machine-readable JSON output, safe dry-run preflight checks, mandatory audit intent tracking, and deterministic exit codes without pulling heavy runtimes.
 
+## Install from a GitHub Release
+
+Download the matching OS and architecture archive from the
+[CLI releases](https://github.com/whysignage/whysignage-cli/releases) page.
+Check the archive against the published `SHA256SUMS.txt` before extracting.
+Archives are available for Linux, macOS and Windows on x86-64 and ARM64.
+Extract the binary and put it on your PATH, then run `whysignage-cli version --json`.
+The GitHub release downloads do not require a local Go installation.
+
 ## Global Flags (Supported on Every Command)
 
 - `--json` — Outputs **100% valid structured JSON** on `stdout`. All human/diagnostic logs go strictly to `stderr`.
@@ -56,7 +65,7 @@ whysignage-cli playlists update --json \
 
 # OAuth 2.1 PKCE token exchange & rotation
 whysignage-cli oauth exchange --json --code "<code>" --client-id "<id>" --redirect-uri "<uri>" --code-verifier "<verifier>"
-whysignage-cli oauth refresh --json --refresh-token "<refresh-token>"
+whysignage-cli oauth refresh --json --refresh-token-file /run/secrets/whysignage_oauth_refresh_token
 
 # Human admin 1-click PQC kill-switch (uses WHYSIGNAGE_ADMIN_TOKEN or --admin-token-file)
 export WHYSIGNAGE_URL="https://signage.example.com"
@@ -73,3 +82,13 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/whysignage-cli ./cmd/wh
 ## Licensing
 
 Dual-licensed under **AGPLv3** ([`LICENSE`](./LICENSE)) and the **WhySignage Commercial License** ([`COMMERCIAL-LICENSE.md`](./COMMERCIAL-LICENSE.md)).
+
+OAuth grants and client credentials can be supplied without shell arguments:
+`--code-file`, `--code-verifier-file`, `--refresh-token-file` and
+`--client-secret-file`, or their `WHYSIGNAGE_OAUTH_CODE`,
+`WHYSIGNAGE_OAUTH_CODE_VERIFIER`, `WHYSIGNAGE_OAUTH_REFRESH_TOKEN` and
+`WHYSIGNAGE_OAUTH_CLIENT_SECRET` environment equivalents. Use owner-only regular
+files (typically mode 0600 or 0400). On Windows, use credential environment
+variables supplied by a secret manager because this CLI cannot verify owner-only
+Windows ACLs through POSIX file modes. API redirects are not followed; configure
+`--server` with the final Core base URL.

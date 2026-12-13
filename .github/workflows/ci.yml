@@ -6,23 +6,36 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   go:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v7
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
       - name: Run unit tests with race detector
         run: go test -race -count=1 -v ./...
       - name: Build static pure-Go binary
         run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/whysignage-cli ./cmd/whysignage-cli
       - name: Smoke test --json version output
         run: ./bin/whysignage-cli version --json
-      - name: Secret scan (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Secret scan (checksum-pinned Gitleaks CLI)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          archive="$tmp/gitleaks_8.24.2_linux_x64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            'https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz' \
+            --output "$archive"
+          printf '%s  %s\n' 'fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e' "$archive" | sha256sum --strict -c -
+          tar -xzf "$archive" -C "$tmp" gitleaks
+          "$tmp/gitleaks" git --log-opts='--all' --redact=100 --no-banner .
